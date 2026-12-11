@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Video PPE Detection</title>
+    <style>
+        #stage { position: relative; display: inline-block; }
+        #player { display: block; max-width: 100%; }
+        #overlay {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            pointer-events: none;   /* lets clicks reach the video controls */
+        }
+    </style>
+</head>
+<body>
+
+    <input type="file" id="file" accept="video/*">
+    <button id="run">Process video</button>
+    <p id="status"></p>
+
+    <div id="stage">
+        <video id="player" controls playsinline muted></video>
+        <canvas id="overlay"></canvas>
+    </div>
+
+    <script>
+        const API = "http://127.0.0.1:8000/predict_video";
+        const fileInput = document.getElementById('file');
+        const runBtn = document.getElementById('run');
+        const statusEl = document.getElementById('status');
+        const player = document.getElementById('player');
+        const overlay = document.getElementById('overlay');
+        const octx = overlay.getContext('2d');
+
+        let result = null;   // the JSON from the server
+
+        function drawDetections(detections) {
+            octx.clearRect(0, 0, overlay.width, overlay.height);
+            octx.lineWidth = Math.max(2, overlay.width / 300);
+            octx.font = `${Math.max(14, overlay.width / 50)}px sans-serif`;
+            for (const d of detections) {
+                const [x1, y1, x2, y2] = d.bbox_xyxy;
+                const bad = d.class_name.startsWith("no_");
+                octx.strokeStyle = octx.fillStyle = bad ? "red" : "lime";
+                octx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+                octx.fillText(
+                    `${d.class_name} ${(d.confidence * 100).toFixed(0)}%`,
+                    x1,
+                    Math.max(14, y1 - 4)
+                );
+            }
+        }
+
+        // Pick the processed frame closest to the given playback time
+        function drawForTime(t) {
+            if (!result || result.frames.length === 0) return;
+            // frames[i].frame === i * stride, so the index is just:
+            let i = Math.round((t * result.fps) / result.stride);
+            i = Math.max(0, Math.min(i, result.frames.length - 1));
+            drawDetections(result.frames[i].detections);
+        }
+
+        // Runs once per presented video frame (plays, pauses, seeks)
+        function onFrame(now, metadata) {
+            drawForTime(metadata.mediaTime);
+            player.requestVideoFrameCallback(onFrame);
+        }
+
+        runBtn.addEventListener('click', async () => {
+            const file = fileInput.files[0];
+            if (!file) { statusEl.textContent = "Choose a video first."; return; }
+
+            runBtn.disabled = true;
+            statusEl.textContent = "Processing... this can take a while for long videos.";
+
+            try {
+                const form = new FormData();
+                form.append("file", file);
+                const res = await fetch(API, { method: "POST", body: form });
+                if (!res.ok) {
+                    statusEl.textContent = "Error: " + res.status;
+                    return;
+                }
+                result = await res.json();
+
+                // overlay resolution = video's native resolution, so box coords line up
+                overlay.width = result.width;
+                overlay.height = result.height;
+
+                // play the ORIGINAL file locally; the server never sends video back
+                player.src = URL.createObjectURL(file);
+                statusEl.textContent = `Done: ${result.frames.length} frames analysed. Press play.`;
+
+                if ('requestVideoFrameCallback' in player) {
+                    player.requestVideoFrameCallback(onFrame);
+                } else {
+                    // fallback for browsers without requestVideoFrameCallback
+                    const tick = () => { drawForTime(player.currentTime); requestAnimationFrame(tick); };
+                    requestAnimationFrame(tick);
+                }
+            } catch (err) {
+                console.error(err);
+                statusEl.textContent = "Request failed: " + err.message;
+            } finally {
+                runBtn.disabled = false;
+            }
+        });
+    </script>
+
+</body>
+</html>

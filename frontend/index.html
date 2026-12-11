@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live PPE Detection</title>
+    <style>
+        #stage { position: relative; display: inline-block; }
+        #webcam { display: block; max-width: 100%; }
+        #overlay {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;   /* stretch to match the video's displayed size */
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="stage">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+    </div>
+    <br>
+    <button id="toggleBtn">Start detection</button>
+    <p id="status"></p>
+
+    <script>
+        const API = "http://127.0.0.1:8000/predict";
+        const video = document.getElementById('webcam');
+        const overlay = document.getElementById('overlay');
+        const octx = overlay.getContext('2d');
+        const statusEl = document.getElementById('status');
+        const toggleBtn = document.getElementById('toggleBtn');
+
+        // offscreen canvas: only used to capture frames to send
+        const capture = document.createElement('canvas');
+        const cctx = capture.getContext('2d');
+
+        let running = false;
+        let runId = 0;
+
+        async function startCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+                video.srcObject = stream;
+            } catch (err) {
+                console.error(err);
+                statusEl.textContent = "Camera error: " + err.message;
+            }
+        }
+
+        function canvasToBlob(c, type = 'image/jpeg', quality = 0.8) {
+            return new Promise(resolve => c.toBlob(resolve, type, quality));
+        }
+
+        function drawDetections(detections) {
+            // match overlay resolution to the video (this also clears it)
+            overlay.width = video.videoWidth;
+            overlay.height = video.videoHeight;
+
+            octx.lineWidth = Math.max(2, overlay.width / 300);
+            octx.font = `${Math.max(14, overlay.width / 50)}px sans-serif`;
+            for (const d of detections) {
+                const [x1, y1, x2, y2] = d.bbox_xyxy;
+                const bad = d.class_name.startsWith("no_");
+                octx.strokeStyle = octx.fillStyle = bad ? "red" : "lime";
+                octx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+                octx.fillText(
+                    `${d.class_name} ${(d.confidence * 100).toFixed(0)}%`,
+                    x1,
+                    Math.max(14, y1 - 4)
+                );
+            }
+        }
+
+        async function detectLoop(myRun) {
+            // stop if toggled off OR a newer run has started
+            if (!running || myRun !== runId) return;
+
+            try {
+                if (video.videoWidth) {
+                    capture.width = video.videoWidth;
+                    capture.height = video.videoHeight;
+                    cctx.drawImage(video, 0, 0);
+
+                    const blob = await canvasToBlob(capture);
+                    if (!running || myRun !== runId) return;
+
+                    const form = new FormData();
+                    form.append("file", blob, "frame.jpg");
+                    const res = await fetch(API, { method: "POST", body: form });
+
+                    // re-check: the world may have changed while we waited
+                    if (!running || myRun !== runId) return;
+
+                    if (!res.ok) {
+                        statusEl.textContent = "Error: " + res.status;
+                    } else {
+                        const data = await res.json();
+
+                        // and again: res.json() is also an await
+                        if (!running || myRun !== runId) return;
+
+                        console.log(data.detections);
+                        drawDetections(data.detections);
+                        statusEl.textContent = `${data.detections.length} detections`;
+                    }
+                }
+            } catch (err) {
+                console.error(err);
+                statusEl.textContent = "Request failed: " + err.message;
+                // brief pause so a dead server doesn't spin the loop
+                await new Promise(r => setTimeout(r, 1000));
+            }
+
+            detectLoop(myRun);
+        }
+
+        toggleBtn.addEventListener('click', () => {
+            running = !running;
+            runId++;   // invalidates any older loop, whether starting or stopping
+            toggleBtn.textContent = running ? "Stop detection" : "Start detection";
+            if (running) {
+                detectLoop(runId);
+            } else {
+                octx.clearRect(0, 0, overlay.width, overlay.height);
+                statusEl.textContent = "";
+            }
+        });
+
+        startCamera();
+    </script>
+
+</body>
+</html>
